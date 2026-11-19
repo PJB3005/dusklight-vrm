@@ -1,8 +1,6 @@
 #include "JSystem/J3DGraphBase/J3DDrawBuffer.h"
 #include "d/d_com_inf_game.h"
 
-#include "glm/gtx/matrix_decompose.hpp"
-#include "loader.hpp"
 #include "mod.hpp"
 #include "ui.hpp"
 
@@ -28,14 +26,14 @@
 
 #include "config.hpp"
 #include "debug_imgui.hpp"
-#include "helpers/hash.hpp"
 #include "helpers/result.hpp"
-#include "pipelines.hpp"
-#include "webgpu/webgpu_cpp.h"
+#include "scene_cache.hpp"
+#include "task_thread.hpp"
 
 DEFINE_HOOK(&daAlink_c::basicModelDraw, LinkBasicModelDraw);
 DEFINE_HOOK(&daAlink_c::modelDraw, LinkDraw);
 DEFINE_HOOK(&daAlink_c::createHeap, LinkCreateHeap);
+DEFINE_HOOK(&daAlink_c::setDrawHand, LinkSetDrawHand);
 
 DEFINE_HOOK(&daDemo00_c::draw, DemoDraw);
 
@@ -212,7 +210,15 @@ void applyFirstPersonMode(daAlink_c const& link, Scene& scene) {
             } else {
                 entity.scale = entity.originalScale;
             }
-            break;
+        }
+
+        if (humanoidBone == bones::vrm::kBoneLeftFoot || humanoidBone == bones::vrm::kBoneRightFoot) {
+            auto& entity = scene.get_entity(foundEnt->second);
+            if (link.checkEquipHeavyBoots()) {
+                entity.scale = {0.001f, 0.001f, 0.001f};
+            } else {
+                entity.scale = entity.originalScale;
+            }
         }
     }
 }
@@ -261,7 +267,6 @@ void calcShading(ActorGltf* actor_gltf, render::UniformGXShading& shading, daAli
 
     shading.lighting.ambientColor = helpers::convertColor(link.tevStr.AmbCol);
     shading.color1 = helpers::convertColor(*mat->getTevColor(1));
-    shading.kColor0 = helpers::convertColor(link.tevStr.TevKColor);
 
     int64_t scalePercent = config::cVarVrmBrightness.get().value();
     auto const scale = static_cast<float>(scalePercent) / static_cast<float>(config::kPercentValueBase);
@@ -316,11 +321,20 @@ bool should_draw_actor() {
         return false;
     }
 
+
     return !link->checkStatusWindowDraw() && !link->checkPlayerNoDraw() && !link->checkWolf() && link->mClothesChangeWaitTimer == 0;
 }
 
 bool shouldRenderLink() {
     return config::cVarRenderLink.get().value();
+}
+
+HookAction on_set_draw_hand_pre(ModContext*, void* args, void*, void*) {
+    if (!gAllActors.empty() && gAllActors[0]) {
+        daAlink_c*& link = mods::arg_ref<daAlink_c*>(args, 0);
+        gAllActors[0]->packet.shading.kColor0 = helpers::convertColor(link->tevStr.TevKColor);
+    }
+    return HOOK_CONTINUE;
 }
 
 HookAction on_link_draw_pre(ModContext*, void* args, void*, void*) {
@@ -392,18 +406,21 @@ HookAction link_create_heap(ModContext*, void* args, void*, void*) {
 }
 
 cPhs_Step ActorGltf::Create() {
-    AuroraGXSync();
-
     auto buf = config::cVarVrmPathHandle.get().value();
 
-    try {
-        auto loadedScene = std::make_shared<Scene>(loader::loadScene(buf.c_str()));
-        packet.scene = loadedScene;
-        scene = std::move(loadedScene);
-    } catch (std::runtime_error const& e) {
-        mods::log::error("Failed to load VRM '{}': {}", buf, e.what());
+    auto loadedScene = scene_cache::load(buf);
+    if (!loadedScene.has_value()) {
         return cPhs_ERROR_e;
     }
+
+    if (loadedScene.value() == nullptr) {
+        return cPhs_LOADING_e;
+    }
+
+    auto new_scene = std::make_shared<Scene>(loadedScene.value()->clone());
+
+    packet.scene = loadedScene.value();
+    scene = std::move(loadedScene.value());
 
     gAllActors.push_back(this);
 
@@ -485,11 +502,12 @@ ModResult modInit() {
     render::init();
     config::init();
     ui::init();
-    pipelines::init();
+    task_thread::init();
 
     mods::hook::add_pre<LinkCreateHeap>(link_create_heap);
     mods::hook::add_pre<LinkBasicModelDraw>(on_link_draw_pre);
     mods::hook::add_pre<LinkDraw>(on_link_draw_pre);
+    mods::hook::add_pre<LinkSetDrawHand>(on_set_draw_hand_pre);
     mods::hook::add_pre<DemoDraw>(on_demo_draw_pre);
 
     if (svc_actor->register_actor(mod_ctx, &ActorGltf::sProfile, &ActorGltf::sProcName,
@@ -505,7 +523,7 @@ ModResult modInit() {
 }
 
 ModResult modShutdown() {
-    pipelines::shutdown();
+    task_thread::shutdown();
     config::shutdown();
 
     return MOD_OK;
