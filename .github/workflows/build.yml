@@ -109,6 +109,14 @@ jobs:
           path: build/mods/*.dusk
           if-no-files-found: error
 
+      - name: Upload PDBs
+        if: matrix.msvc_arch
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdb-${{matrix.platform}}
+          path: build/*.pdb
+          if-no-files-found: error
+
   combine:
     name: Combine bundles
     needs: build
